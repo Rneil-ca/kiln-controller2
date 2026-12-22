@@ -9,12 +9,14 @@ import types
 import pytest
 
 from lib.oven import (
+    ControlWatchdog,
     DupFilter,
     Duplogger,
     END_COMPLETED,
     Max31855_Error,
     Max31856_Error,
     Oven,
+    OvenNotReadyError,
     PID,
     Profile,
     RestartRetry,
@@ -2174,6 +2176,8 @@ def _patch_hardware_deps(monkeypatch):
     monkeypatch.setattr(config, "spi_cs", 4, raising=False)
     monkeypatch.setattr(config, "sensor_time_wait", 2, raising=False)
     monkeypatch.setattr(config, "temperature_average_samples", 5, raising=False)
+    # no real watchdog thread in tests that build a RealOven
+    monkeypatch.setattr(config, "control_watchdog_seconds", 0, raising=False)
 
 
 def test_output_heater_cycles(monkeypatch):
@@ -2599,3 +2603,415 @@ def test_run_profile_rejected_unless_idle(no_auto_restarts):
         assert oven.run_sequence == seq
         assert oven.cost == 1.5
         assert oven.pid is pid
+
+
+########################################################################
+# non-finite readings, a zero reading, pid input guard
+########################################################################
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_get_temperature_non_finite_is_a_failed_read(bad):
+    sensor = make_sensor(bad)
+    assert sensor.get_temperature() is None
+    assert sensor.status.good_calls == 0
+    assert sensor.status.bad_calls == 1
+
+
+def test_get_temperature_non_finite_is_not_ignorable(monkeypatch):
+    # the ignore_tc_* flags only cover thermocouple faults, not garbage
+    monkeypatch.setattr(config, "ignore_tc_unknown_error", True)
+    sensor = make_sensor(float("nan"))
+    assert sensor.get_temperature() is None
+    assert sensor.status.bad_calls == 1
+
+
+def test_sensor_thread_keeps_a_zero_reading(monkeypatch):
+    """0.0 degC is a real temperature; only None is a failed read"""
+    _patch_hardware_deps(monkeypatch)
+    sensor = oven_module().TempSensorReal()
+    reads = iter([0.0, None])
+    monkeypatch.setattr(sensor, "get_temperature", lambda: next(reads))
+    calls = [0]
+
+    def fake_sleep(secs):
+        calls[0] += 1
+        if calls[0] >= 2:
+            raise StopIteration
+
+    monkeypatch.setattr(oven_module().time, "sleep", fake_sleep)
+    with pytest.raises(StopIteration):
+        sensor.run()
+    assert sensor.temptracker.temps == [0.0]
+    assert sensor.has_reading() is True
+
+
+@pytest.mark.parametrize("setpoint,ispoint", [(float("nan"), 100.0), (100.0, float("nan"))])
+def test_pid_never_heats_on_non_finite_input(monkeypatch, setpoint, ispoint):
+    monkeypatch.setattr(config, "throttle_below_temp", 0)
+    pid = PID(ki=config.pid_ki, kd=config.pid_kd, kp=config.pid_kp)
+    now = datetime.datetime.now()
+    assert pid.compute(setpoint, ispoint, now) == 0
+    # and the NaN must not leak into the next cycle's derivative term
+    out = pid.compute(100.0, 99.0, now + datetime.timedelta(seconds=2))
+    assert out == out  # not NaN
+    assert 0 <= out <= 1
+
+
+########################################################################
+# output claims the pin off, trip / rearm
+########################################################################
+
+
+def test_output_claims_pin_at_the_off_level(monkeypatch):
+    """direction-then-value would drive the library default (low) first,
+    which is ON for an inverted relay"""
+    _patch_hardware_deps(monkeypatch)
+    monkeypatch.setattr(config, "gpio_heat_invert", True, raising=False)
+    calls = []
+
+    class SwitchingPin(FakeDigitalInOut):
+        def __init__(self, pin):
+            super().__init__(pin)
+            self.ready = True  # from here on, record what Output does to the pin
+
+        def switch_to_output(self, value=False, **kw):
+            calls.append(("switch_to_output", value))
+            object.__setattr__(self, "value", value)
+
+        def __setattr__(self, name, val):
+            if name in ("direction", "value") and getattr(self, "ready", False):
+                calls.append((name, val))
+            object.__setattr__(self, name, val)
+
+    monkeypatch.setattr(
+        oven_module(),
+        "digitalio",
+        types.SimpleNamespace(DigitalInOut=SwitchingPin, Direction=types.SimpleNamespace(OUTPUT=1)),
+    )
+    out = oven_module().Output()
+    assert calls[0] == ("switch_to_output", True)  # True is OFF when inverted
+    assert out.heater.value is True is out.off
+    assert ("direction", 1) not in calls
+
+
+def test_output_trip_blocks_heat_until_rearm(monkeypatch):
+    _patch_hardware_deps(monkeypatch)
+    out = oven_module().Output()
+    out.heat(0)
+    assert out.heater.value is True
+    out.trip()
+    assert out.heater.value is False
+    out.heat(0)  # a control thread that comes back must not re-energise
+    assert out.heater.value is False
+    out.rearm()
+    out.heat(0)
+    assert out.heater.value is True
+
+
+def test_output_trip_never_raises(monkeypatch):
+    _patch_hardware_deps(monkeypatch)
+    out = oven_module().Output()
+
+    class BrokenPin:
+        @property
+        def value(self):
+            return None
+
+        @value.setter
+        def value(self, v):
+            raise OSError("pin already released")
+
+    out.heater = BrokenPin()
+    out.trip()
+    assert out.tripped is True
+
+
+def test_output_rearm_undoes_shutdown(monkeypatch):
+    """used when a restart (execv) fails and the process carries on"""
+    _patch_hardware_deps(monkeypatch)
+    out = oven_module().Output()
+    out.shutdown()
+    out.rearm()
+    out.heat(0)
+    assert out.heater.value is True
+
+
+########################################################################
+# control watchdog
+########################################################################
+
+
+def _watchdog_oven(monkeypatch, heartbeat_age, time_step=2):
+    _patch_hardware_deps(monkeypatch)
+    out = oven_module().Output()
+    out.heat(0)  # the dangerous state: pin on
+    fake = types.SimpleNamespace(
+        control_heartbeat=time.monotonic() - heartbeat_age, time_step=time_step, output=out
+    )
+    return fake, out
+
+
+def test_watchdog_forces_heater_off_when_the_loop_stalls(monkeypatch):
+    monkeypatch.setattr(config, "control_watchdog_seconds", 20, raising=False)
+    fake, out = _watchdog_oven(monkeypatch, heartbeat_age=25)
+    sent = []
+    monkeypatch.setattr(oven_module(), "sd_notify", lambda m: sent.append(m))
+    wd = ControlWatchdog(fake)
+    assert wd.check() is False
+    assert out.heater.value is False
+    assert out.tripped is True
+    assert sent == []  # a stalled loop must not keep the systemd watchdog fed
+
+
+def test_watchdog_leaves_a_healthy_loop_alone_and_feeds_systemd(monkeypatch):
+    monkeypatch.setattr(config, "control_watchdog_seconds", 20, raising=False)
+    fake, out = _watchdog_oven(monkeypatch, heartbeat_age=3)
+    sent = []
+    monkeypatch.setattr(oven_module(), "sd_notify", lambda m: sent.append(m))
+    wd = ControlWatchdog(fake)
+    assert wd.check() is True
+    assert out.heater.value is True
+    assert out.tripped is False
+    assert sent == ["WATCHDOG=1"]
+
+
+def test_watchdog_limit_is_never_below_a_few_duty_cycles(monkeypatch):
+    monkeypatch.setattr(config, "control_watchdog_seconds", 5, raising=False)
+    fake, out = _watchdog_oven(monkeypatch, heartbeat_age=0, time_step=10)
+    assert ControlWatchdog(fake).limit() == 30
+    fake.control_heartbeat = time.monotonic() - 20  # < 3 duty cycles: fine
+    assert ControlWatchdog(fake).check() is True
+
+
+def test_watchdog_keeps_the_pin_off_while_stalled(monkeypatch):
+    monkeypatch.setattr(config, "control_watchdog_seconds", 20, raising=False)
+    fake, out = _watchdog_oven(monkeypatch, heartbeat_age=60)
+    wd = ControlWatchdog(fake)
+    wd.check()
+    out.heater.value = True  # something switched it back on
+    wd.check()
+    assert out.heater.value is False
+
+
+def test_watchdog_recovery_clears_the_stall_flag(monkeypatch):
+    monkeypatch.setattr(config, "control_watchdog_seconds", 20, raising=False)
+    fake, out = _watchdog_oven(monkeypatch, heartbeat_age=60)
+    monkeypatch.setattr(oven_module(), "sd_notify", lambda m: True)
+    wd = ControlWatchdog(fake)
+    wd.check()
+    assert wd.stalled is True
+    fake.control_heartbeat = time.monotonic()
+    assert wd.check() is True
+    assert wd.stalled is False
+
+
+def test_watchdog_thread_survives_a_failing_check(monkeypatch):
+    fake, _ = _watchdog_oven(monkeypatch, heartbeat_age=0)
+    wd = ControlWatchdog(fake)
+    checks = [0]
+
+    def broken():
+        checks[0] += 1
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(wd, "check", broken)
+
+    def fake_sleep(secs):
+        if checks[0] >= 3:
+            raise StopIteration
+
+    monkeypatch.setattr(oven_module().time, "sleep", fake_sleep)
+    with pytest.raises(StopIteration):
+        wd.run()
+    assert checks[0] == 3
+
+
+def test_watchdog_stops_a_hung_control_thread_end_to_end(monkeypatch):
+    """a real thread stuck (as in a blocked fsync) right after switching
+    the heater on; the real watchdog thread must switch it off"""
+    monkeypatch.setattr(config, "control_watchdog_seconds", 1, raising=False)
+    _patch_hardware_deps(monkeypatch)
+    out = oven_module().Output()
+    fake = types.SimpleNamespace(control_heartbeat=time.monotonic(), time_step=0.1, output=out)
+    release = threading.Event()
+
+    def hung_control_loop():
+        out.heat(0)
+        release.wait(10)  # blocked in "fsync"
+
+    t = threading.Thread(target=hung_control_loop, daemon=True)
+    t.start()
+    wd = ControlWatchdog(fake, interval=0.05)
+    wd.start()
+    try:
+        deadline = time.monotonic() + 5
+        while out.heater.value is not False and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert out.heater.value is False
+    finally:
+        release.set()
+        t.join(2)
+
+
+def test_sd_notify_without_systemd_is_a_noop(monkeypatch):
+    monkeypatch.delenv("NOTIFY_SOCKET", raising=False)
+    assert oven_module().sd_notify("WATCHDOG=1") is False
+
+
+def test_sd_notify_sends_to_the_notify_socket(monkeypatch, tmp_path):
+    import socket
+
+    path = str(tmp_path / "notify")
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    server.bind(path)
+    server.settimeout(2)
+    try:
+        monkeypatch.setenv("NOTIFY_SOCKET", path)
+        assert oven_module().sd_notify("WATCHDOG=1") is True
+        assert server.recv(100) == b"WATCHDOG=1"
+    finally:
+        server.close()
+
+
+def test_sd_notify_never_raises(monkeypatch, tmp_path):
+    monkeypatch.setenv("NOTIFY_SOCKET", str(tmp_path / "nobody-listens"))
+    assert oven_module().sd_notify("WATCHDOG=1") is False
+
+
+def _real_oven(monkeypatch):
+    _patch_hardware_deps(monkeypatch)
+    monkeypatch.setattr(config, "automatic_restarts", False)
+    monkeypatch.setattr(config, "thermocouple_offset", 0)
+
+    class FakeSensor:
+        def start(self):
+            pass
+
+        def temperature(self):
+            return 100.0
+
+    monkeypatch.setattr(oven_module(), "Max31855", lambda: FakeSensor())
+    monkeypatch.setitem(sys.modules, "board", types.SimpleNamespace(board_id="TEST_BOARD"))
+    monkeypatch.setattr(oven_module().Oven, "start", lambda self: None)
+    return oven_module().RealOven()
+
+
+def test_real_oven_starts_the_watchdog_unless_disabled(monkeypatch):
+    started = []
+    monkeypatch.setattr(ControlWatchdog, "start", lambda self: started.append(self))
+    oven = _real_oven(monkeypatch)  # helper sets control_watchdog_seconds = 0
+    assert oven.watchdog is None and started == []
+
+    monkeypatch.setattr(config, "control_watchdog_seconds", 20, raising=False)
+    oven = oven_module().RealOven()
+    assert isinstance(oven.watchdog, ControlWatchdog) and started == [oven.watchdog]
+
+
+def test_run_once_beats_the_heartbeat(monkeypatch):
+    oven = _real_oven(monkeypatch)
+    monkeypatch.setattr(oven_module().time, "sleep", lambda s: None)
+    oven.control_heartbeat = 0
+    oven._run_once()
+    assert oven.control_heartbeat > 0
+
+
+def test_trip_during_a_firing_ends_it_when_the_loop_recovers(monkeypatch):
+    oven = _real_oven(monkeypatch)
+    oven.profile = get_profile()
+    oven.state = "RUNNING"
+    oven.output.heat(0)
+    oven.output.trip()  # what the watchdog did
+
+    oven.recover_from_watchdog_trip()
+
+    assert oven.state == "IDLE"
+    assert oven.end_reasons[oven.run_sequence] == "control loop stalled"
+    assert oven.output.tripped is False  # usable again for the next firing
+    assert oven.output.heater.value is False  # but nothing heats now
+
+
+def test_trip_while_idle_just_rearms(monkeypatch):
+    oven = _real_oven(monkeypatch)
+    oven.output.trip()
+    oven.recover_from_watchdog_trip()
+    assert oven.state == "IDLE"
+    assert oven.output.tripped is False
+
+
+def test_trip_during_tuning_stays_latched(monkeypatch):
+    oven = _real_oven(monkeypatch)
+    oven.state = "TUNING"
+    oven.output.trip()
+    oven.recover_from_watchdog_trip()
+    assert oven.state == "TUNING"
+    assert oven.output.tripped is True
+
+
+def test_trip_still_rearms_if_ending_the_run_fails(monkeypatch):
+    oven = _real_oven(monkeypatch)
+    oven.profile = get_profile()
+    oven.state = "RUNNING"
+    oven.output.trip()
+
+    def boom(reason="stopped"):
+        raise OSError("disk gone")
+
+    monkeypatch.setattr(oven, "abort_run", boom)
+    with pytest.raises(OSError):
+        oven.recover_from_watchdog_trip()
+    assert oven.output.tripped is False  # run()'s handler takes over from here
+
+
+########################################################################
+# no run until the thermocouple has produced a reading
+########################################################################
+
+
+def _oven_with_sensor(ready):
+    oven = Oven()
+    oven.board = FakeBoard(20.0)
+    oven.board.temp_sensor.has_reading = lambda: ready[0]
+    return oven
+
+
+def test_run_profile_refused_until_the_sensor_has_a_reading(no_auto_restarts):
+    ready = [False]
+    oven = _oven_with_sensor(ready)
+    with pytest.raises(OvenNotReadyError):
+        oven.run_profile(get_profile())
+    assert oven.state == "IDLE"
+    ready[0] = True
+    oven.run_profile(get_profile())
+    assert oven.state == "RUNNING"
+
+
+def test_not_ready_is_an_oven_busy_error_for_existing_callers(no_auto_restarts):
+    from lib.oven import OvenBusyError
+
+    assert issubclass(OvenNotReadyError, OvenBusyError)
+
+
+def test_sensor_without_has_reading_counts_as_ready(no_auto_restarts):
+    oven = Oven()
+    oven.board = FakeBoard(20.0)  # FakeTempSensor has no has_reading()
+    assert oven.sensor_ready() is True
+    oven.run_profile(get_profile())
+    assert oven.state == "RUNNING"
+
+
+def test_automatic_restart_waits_for_the_first_reading(no_auto_restarts, monkeypatch):
+    ready = [False]
+    oven = _oven_with_sensor(ready)
+    restarts = []
+    monkeypatch.setattr(oven_module().Oven, "should_i_automatic_restart", lambda self: True)
+    monkeypatch.setattr(oven_module().Oven, "automatic_restart", lambda self: restarts.append(1))
+    monkeypatch.setattr(oven_module().time, "sleep", lambda s: None)
+
+    oven._run_once()
+    oven._run_once()
+    assert restarts == []  # would have heated a warm kiln as if it were 0 degC
+
+    ready[0] = True
+    oven._run_once()
+    assert restarts == [1]

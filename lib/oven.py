@@ -3,8 +3,10 @@ import time
 import datetime
 import logging
 import json
+import math
 import config
 import os
+import socket
 import digitalio
 import adafruit_bitbangio as bitbangio
 import statistics
@@ -42,6 +44,32 @@ class OvenBusyError(Exception):
     silently replacing the firing under the live control thread."""
 
 
+class OvenNotReadyError(OvenBusyError):
+    """a run was requested before the thermocouple has produced a single
+    valid reading. until then the sensor reports 0, so the controller
+    would see a cold kiln and heat at full power. subclass of
+    OvenBusyError so existing callers treat it as "try again shortly"."""
+
+
+def sd_notify(message):
+    """send a notification to systemd (WATCHDOG=1, ...) when running under
+    a unit with NotifyAccess. returns True if it was sent. does nothing
+    outside systemd. never raises."""
+    addr = os.environ.get("NOTIFY_SOCKET")
+    if not addr:
+        return False
+    if addr.startswith("@"):
+        addr = "\0" + addr[1:]
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(1)
+            sock.connect(addr)
+            sock.sendall(message.encode())
+        return True
+    except OSError:
+        return False
+
+
 class Duplogger:
     def __init__(self):
         self.log = logging.getLogger("%s.dupfree" % (__name__))
@@ -66,15 +94,27 @@ class Output(object):
     def __init__(self):
         self.active = False
         self.heater = digitalio.DigitalInOut(config.gpio_heat)
-        self.heater.direction = digitalio.Direction.OUTPUT
         self.off = config.gpio_heat_invert
         self.on = not self.off
         self.shut_down = False
+        # set by the control watchdog when the control loop stalled. like
+        # shut_down it keeps heat() from switching the pin on, but it can
+        # be cleared again with rearm() once the loop is running.
+        self.tripped = False
+        # claim the pin already driven to its OFF level. setting the
+        # direction first drives the library default (low), which is the
+        # ON level of an inverted (active-low) relay.
+        switch_to_output = getattr(self.heater, "switch_to_output", None)
+        if switch_to_output is not None:
+            switch_to_output(value=self.off)
+        else:
+            self.heater.direction = digitalio.Direction.OUTPUT
+            self.heater.value = self.off
 
     def heat(self, sleepfor):
-        # once shutdown() has run the heater stays off, even if the control
-        # thread is still inside its loop while the process exits
-        self.heater.value = self.off if self.shut_down else self.on
+        # once shutdown() has run (or the watchdog tripped) the heater
+        # stays off, even if the control thread is still inside its loop
+        self.heater.value = self.off if (self.shut_down or self.tripped) else self.on
         time.sleep(sleepfor)
 
     def cool(self, sleepfor):
@@ -97,6 +137,22 @@ class Output(object):
         except Exception:
             log.error("could not drive the heater pin off", exc_info=True)
 
+    def trip(self):
+        """the control watchdog's emergency off: drive the pin off now and
+        keep heat() from switching it on until rearm(). same rules as
+        shutdown(): no lock, any thread, never raises."""
+        self.tripped = True
+        try:
+            self.heater.value = self.off
+        except Exception:
+            log.error("could not drive the heater pin off", exc_info=True)
+
+    def rearm(self):
+        """allow heat() to drive the pin again after a trip() or a
+        shutdown() that turned out not to end the process."""
+        self.tripped = False
+        self.shut_down = False
+
 
 # wrapper for blinka board
 class Board(object):
@@ -104,9 +160,14 @@ class Board(object):
     runs.
     """
 
+    # optional second thermocouple, used only to cross-check the first
+    temp_sensor2 = None
+
     def __init__(self):
         log.info("board: %s" % (self.name))
         self.temp_sensor.start()
+        if self.temp_sensor2 is not None:
+            self.temp_sensor2.start()
 
 
 class RealBoard(Board):
@@ -119,6 +180,7 @@ class RealBoard(Board):
         self.name = None
         self.load_libs()
         self.temp_sensor = self.choose_tempsensor()
+        self.temp_sensor2 = self.choose_second_tempsensor()
         Board.__init__(self)
 
     def load_libs(self):
@@ -131,6 +193,29 @@ class RealBoard(Board):
             return Max31855()
         if config.max31856:
             return Max31856()
+
+    def choose_second_tempsensor(self):
+        """an optional second thermocouple breakout of the same kind on
+        the same SPI bus, selected by its own chip select (config.spi_cs2).
+        it never drives the PID; it only vouches for the first one."""
+        cs2 = getattr(config, "spi_cs2", None)
+        if cs2 is None:
+            return None
+        first = self.temp_sensor
+        shared = dict(cs_pin=cs2, spi=first.spi, bus_lock=first.bus_lock, name="thermocouple 2")
+        if config.max31855:
+            sensor = Max31855(**shared)
+        elif config.max31856:
+            tc_type = getattr(config, "thermocouple_type_2", None)
+            sensor = Max31856(tc_type=tc_type, **shared)
+        else:
+            return None
+        if not getattr(config, "thermocouple_max_difference", 0):
+            log.warning(
+                "second thermocouple configured but thermocouple_max_difference is 0: "
+                "the two are not compared, only the second one's health is checked"
+            )
+        return sensor
 
 
 class SimulatedBoard(Board):
@@ -184,12 +269,25 @@ class TempSensorReal(TempSensor):
         config.temperature_average_samples
     """
 
-    def __init__(self):
+    # shared by every sensor on one SPI bus so only one transfer is in
+    # flight at a time. None (no locking) only for sensors built without
+    # __init__, as the tests do.
+    bus_lock = None
+    # how this sensor is named in log lines; the first one stays untagged
+    name = "thermocouple"
+
+    def __init__(self, cs_pin=None, spi=None, bus_lock=None, name=None):
         TempSensor.__init__(self)
         self.sleeptime = self.time_step / float(config.temperature_average_samples)
         self.temptracker = TempTracker()
-        self.spi_setup()
-        self.cs = digitalio.DigitalInOut(config.spi_cs)
+        if name:
+            self.name = name
+        self.bus_lock = bus_lock if bus_lock is not None else threading.Lock()
+        if spi is not None:
+            self.spi = spi  # a second sensor reuses the first one's bus
+        else:
+            self.spi_setup()
+        self.cs = digitalio.DigitalInOut(cs_pin if cs_pin is not None else config.spi_cs)
         # time of the last good read. starts at creation so a sensor that
         # never produces a value also goes stale. monotonic, so a clock
         # change cannot hide or fake staleness.
@@ -209,12 +307,32 @@ class TempSensorReal(TempSensor):
             self.spi = board.SPI()
             log.info("Hardware SPI selected for reading thermocouple")
 
+    def _tag(self):
+        return "" if self.name == "thermocouple" else "[%s] " % (self.name)
+
+    def read_raw(self):
+        if self.bus_lock is None:
+            return self.raw_temp()
+        with self.bus_lock:
+            return self.raw_temp()
+
     def get_temperature(self):
         """read temp from tc. thermocouple libs report celsius and the
         server always works in celsius, so no conversion is done here.
         conversion to the display scale happens at the api boundaries."""
         try:
-            temp = self.raw_temp()  # raw_temp provided by subclasses
+            temp = self.read_raw()  # raw_temp provided by subclasses
+            if not math.isfinite(temp):
+                # NaN/inf from a bad conversion or a flaky bus. NaN poisons
+                # the median and every comparison against it is False, so
+                # it would sail past the over-temperature checks. a failed
+                # read, whatever the ignore_tc_* settings say.
+                log.error(
+                    "%sProblem reading temp: sensor returned non-finite value %r"
+                    % (self._tag(), temp)
+                )
+                self.status.bad()
+                return None
             self.status.good()
             return temp
         except ThermocoupleError as tce:
@@ -224,19 +342,19 @@ class TempSensorReal(TempSensor):
             else:
                 detail = tce.message
             if tce.ignore:
-                log.error("Problem reading temp (ignored) %s" % (detail))
+                log.error("%sProblem reading temp (ignored) %s" % (self._tag(), detail))
                 self.status.good()
             else:
                 # exc_info logs the traceback including the chained
                 # underlying RuntimeError, so "unknown" errors can be
                 # diagnosed from the log.
-                log.error("Problem reading temp %s" % (detail), exc_info=True)
+                log.error("%sProblem reading temp %s" % (self._tag(), detail), exc_info=True)
                 self.status.bad()
         except Exception:
             # anything else (an OSError from the spi layer, say) is a
             # failed read too. letting it escape ends the sensor thread,
             # which freezes the temperature at its last median.
-            log.error("Unexpected error reading temp", exc_info=True)
+            log.error("%sUnexpected error reading temp" % (self._tag()), exc_info=True)
             self.status.bad()
         return None
 
@@ -255,7 +373,8 @@ class TempSensorReal(TempSensor):
     def run(self):
         while True:
             temp = self.get_temperature()
-            if temp:
+            # None means a failed read. 0.0 is a real reading.
+            if temp is not None:
                 self.temptracker.add(temp)
                 self.last_good_read = time.monotonic()
             time.sleep(self.sleeptime)
@@ -331,9 +450,9 @@ class ThermocoupleTracker(object):
 class Max31855(TempSensorReal):
     """each subclass expected to handle errors and get temperature"""
 
-    def __init__(self):
-        TempSensorReal.__init__(self)
-        log.info("thermocouple MAX31855")
+    def __init__(self, **kwargs):
+        TempSensorReal.__init__(self, **kwargs)
+        log.info("%s MAX31855" % (self.name))
         import adafruit_max31855
 
         self.thermocouple = adafruit_max31855.MAX31855(self.spi, self.cs)
@@ -438,13 +557,13 @@ class Max31856_Error(ThermocoupleError):
 class Max31856(TempSensorReal):
     """each subclass expected to handle errors and get temperature"""
 
-    def __init__(self):
-        TempSensorReal.__init__(self)
-        log.info("thermocouple MAX31856")
+    def __init__(self, tc_type=None, **kwargs):
+        TempSensorReal.__init__(self, **kwargs)
+        log.info("%s MAX31856" % (self.name))
         import adafruit_max31856
 
         self.thermocouple = adafruit_max31856.MAX31856(
-            self.spi, self.cs, thermocouple_type=config.thermocouple_type
+            self.spi, self.cs, thermocouple_type=tc_type or config.thermocouple_type
         )
         if config.ac_freq_50hz == True:
             self.thermocouple.noise_rejection = 50
@@ -474,6 +593,9 @@ class Oven(threading.Thread):
         self.temperature = 0
         self.time_step = config.sensor_time_wait
         self.alert_manager = None
+        # monotonic time the control loop last started a pass. the control
+        # watchdog (RealOven) forces the heater off when this goes stale.
+        self.control_heartbeat = time.monotonic()
         # set by set_ovenwatcher() after construction; the control
         # thread starts in __init__ (subclasses) and may attempt an
         # automatic restart before the watcher is attached, so this
@@ -512,6 +634,47 @@ class Oven(threading.Thread):
     def shutdown(self):
         """force the heater off because the process is exiting. nothing
         to do for an oven with no real output; RealOven overrides this."""
+
+    def rearm(self):
+        """undo shutdown() when the process turned out not to exit.
+        nothing to do for an oven with no real output."""
+
+    def recover_from_watchdog_trip(self):
+        """called by the control loop at the top of every pass. nothing to
+        do for an oven with no watchdog; RealOven overrides this."""
+
+    def sensor_ready(self):
+        """True once the thermocouple has produced a real reading. before
+        that it reports 0 degC, which is not a temperature: a PID fed that
+        would see a cold kiln and heat at full power. a sensor object
+        without has_reading() is taken to be ready."""
+        board = getattr(self, "board", None)
+        for name in ("temp_sensor", "temp_sensor2"):
+            has_reading = getattr(getattr(board, name, None), "has_reading", None)
+            if has_reading is not None and not has_reading():
+                return False
+        return True
+
+    def second_sensor(self):
+        """the optional second thermocouple, or None"""
+        return getattr(getattr(self, "board", None), "temp_sensor2", None)
+
+    def _hottest_temp(self):
+        """highest reading of the configured thermocouples in celsius, or
+        None if none can be read. the over-temperature limit applies to
+        whichever one is hotter. the offset is a calibration of the first
+        sensor and is not applied to the second."""
+        temps = []
+        first = self._current_temp()
+        if first is not None:
+            temps.append(first)
+        sensor2 = self.second_sensor()
+        if sensor2 is not None:
+            try:
+                temps.append(sensor2.temperature())
+            except Exception:
+                pass
+        return max(temps) if temps else None
 
     def reset(self):
         self.cost = 0
@@ -571,6 +734,10 @@ class Oven(threading.Thread):
             # alert. refuse unless idle.
             if self.state != "IDLE":
                 raise OvenBusyError("cannot run, oven state is %s" % (self.state))
+            if not self.sensor_ready():
+                raise OvenNotReadyError(
+                    "cannot run, no temperature reading from the thermocouple yet"
+                )
             self._run_profile_locked(profile, startat, allow_seek)
 
     def _run_profile_locked(self, profile, startat, allow_seek):
@@ -720,7 +887,7 @@ class Oven(threading.Thread):
         emits the matching alert whether or not the run is aborted:
         the ignore_* flags decide whether to keep firing, but either
         way you want to know it happened."""
-        temp = self._current_temp()
+        temp = self._hottest_temp()
         if temp is not None and temp >= to_c(config.emergency_shutoff_temp):
             log.info("emergency!!! temperature too high")
             self._emit(
@@ -753,7 +920,64 @@ class Oven(threading.Thread):
             if getattr(config, "ignore_tc_stale_reading", False) == False:
                 self.abort_run(reason="temperature reading stale")
 
+        self.check_second_thermocouple()
         self.check_heat_rate_emergency()
+
+    def check_second_thermocouple(self):
+        """with a second thermocouple fitted, stop the firing if it is
+        unhealthy or if it disagrees with the first by more than
+        config.thermocouple_max_difference. one sensor failing in a way
+        that still looks plausible (a loose junction, drift, a probe that
+        slid out of the kiln) is exactly what a single sensor cannot
+        detect. a second sensor that has gone quiet can no longer vouch
+        for the first, so that ends the firing too."""
+        sensor2 = self.second_sensor()
+        if sensor2 is None or self.state not in ("RUNNING", "PAUSED"):
+            return
+
+        if sensor2.status.over_error_limit():
+            log.info("emergency!!! too many errors in a short period on thermocouple 2")
+            try:
+                error_percent = round(sensor2.status.error_percent())
+            except Exception:
+                error_percent = None
+            self._emit("tc_failure", error_percent=error_percent, sensor=2)
+            if config.ignore_tc_too_many_errors == False:
+                self.abort_run(reason="too many errors on thermocouple 2")
+                return
+
+        stale_limit = getattr(config, "emergency_stale_reading_seconds", 30)
+        stale_for = sensor2.seconds_since_good_read()
+        if stale_limit and stale_for > stale_limit:
+            log.info("emergency!!! no valid reading from thermocouple 2 for %d seconds" % stale_for)
+            self._emit("tc_failure", stale_seconds=round(stale_for), sensor=2)
+            if getattr(config, "ignore_tc_stale_reading", False) == False:
+                self.abort_run(reason="thermocouple 2 reading stale")
+                return
+
+        limit = getattr(config, "thermocouple_max_difference", 0)
+        if not limit or not self.sensor_ready():
+            return
+        try:
+            temp1 = self.board.temp_sensor.temperature()
+            temp2 = sensor2.temperature()
+        except Exception:
+            return
+        difference = abs(temp1 - temp2)
+        if difference > delta_to_c(limit):
+            log.info(
+                "emergency!!! thermocouples disagree: %0.1f vs %0.1f"
+                % (to_display(temp1), to_display(temp2))
+            )
+            self._emit(
+                "tc_mismatch",
+                temperature=round(to_display(temp1), 1),
+                temperature2=round(to_display(temp2), 1),
+                difference=round(delta_to_display(difference), 1),
+                limit=limit,
+            )
+            if getattr(config, "ignore_tc_mismatch", False) == False:
+                self.abort_run(reason="thermocouples disagree")
 
     def target_is_rising(self):
         """True if the profile currently demands the kiln heat up, i.e.
@@ -832,8 +1056,7 @@ class Oven(threading.Thread):
         # 0. baselining on that made the first real reading of a warm kiln
         # look like a leap from 0 C: a false critical alert on every restart.
         # getattr: a sensor object without the method is taken to have one.
-        has_reading = getattr(self.board.temp_sensor, "has_reading", None)
-        if has_reading is not None and not has_reading():
+        if not self.sensor_ready():
             return
 
         # temp_implausible: one reading that leaps from the previous one
@@ -988,6 +1211,13 @@ class Oven(threading.Thread):
             "catching_up": self.catching_up,
             "temp_errors": temp_errors,
         }
+        sensor2 = self.second_sensor()
+        if sensor2 is not None:
+            # reported as read, without the first sensor's offset
+            try:
+                state["temperature2"] = to_display(sensor2.temperature())
+            except Exception:
+                state["temperature2"] = None
         return state
 
     def get_display_pidstats(self):
@@ -1302,6 +1532,8 @@ class Oven(threading.Thread):
 
     def _run_once(self):
         log.debug("Oven running on " + threading.current_thread().name)
+        self.control_heartbeat = time.monotonic()
+        self.recover_from_watchdog_trip()
         if self.state == "IDLE":
             if not self.restart_outage_checked:
                 self.restart_outage_checked = True
@@ -1310,7 +1542,13 @@ class Oven(threading.Thread):
             # is being stopped (or started) on the API thread is never
             # resumed from a restart file that is about to be rewritten
             with self._state_lock:
-                if self.state == "IDLE" and self.should_i_automatic_restart() == True:
+                if self.state == "IDLE" and not self.sensor_ready():
+                    # a resume right after boot would run the PID on the
+                    # sensor's placeholder 0 degC and heat at full power.
+                    # wait for the first real reading; the restart window
+                    # keeps running, so a dead sensor still ends the wait.
+                    duplog.info("automatic restart waiting for the first temperature reading")
+                elif self.state == "IDLE" and self.should_i_automatic_restart() == True:
                     self.automatic_restart()
             self.check_safety_detectors()
             self.check_cooled_safe()
@@ -1502,12 +1740,38 @@ class RealOven(Oven):
         # start thread
         self.start()
 
+        # independent of the control thread, so it still runs when that
+        # thread is stuck (a blocked fsync, log write or lock)
+        self.watchdog = None
+        if getattr(config, "control_watchdog_seconds", 20):
+            self.watchdog = ControlWatchdog(self)
+            self.watchdog.start()
+
     def reset(self):
         super().reset()
         self.output.cool(0)
 
     def shutdown(self):
         self.output.shutdown()
+
+    def rearm(self):
+        self.output.rearm()
+
+    def recover_from_watchdog_trip(self):
+        """the watchdog cut the heater because this loop stalled. now that
+        the loop is running again, end the firing it interrupted (the
+        kiln was left unheated for an unknown time, so carrying on would
+        not follow the schedule) and allow the output again. the autotuner
+        drives the output itself, so a trip during tuning stays latched
+        until the oven is idle again."""
+        if not self.output.tripped or self.state == "TUNING":
+            return
+        log.error("control loop stalled, heater was forced off by the watchdog")
+        try:
+            if self.state in ("RUNNING", "PAUSED"):
+                self.abort_run(reason="control loop stalled")
+        finally:
+            self.output.rearm()
 
     def heat_then_cool(self):
         pid = self.pid.compute(
@@ -1552,6 +1816,62 @@ class RealOven(Oven):
             )
         except KeyError:
             pass
+
+
+class ControlWatchdog(threading.Thread):
+    """forces the heater off when the control loop stops making progress.
+
+    the control thread can block with the heater ON: heat_then_cool() does
+    not switch off when the PID output is 1 (there is no off time), so the
+    pin stays on through the state save (an fsync), logging and lock
+    waits. if any of those hang, nothing else would ever turn it off. this
+    thread shares no lock with the control thread; it only watches
+    oven.control_heartbeat and drives the pin through Output.trip().
+
+    under systemd with WatchdogSec set it also pings the service watchdog,
+    but only while the control loop is healthy, so a hung loop ends in
+    systemd killing the process (which releases the GPIO line) as well."""
+
+    def __init__(self, oven, interval=1.0):
+        threading.Thread.__init__(self)
+        self.daemon = True
+        self.oven = oven
+        self.interval = interval
+        self.stalled = False
+
+    def limit(self):
+        """seconds without a heartbeat that count as a stall: the
+        configured limit, but never less than several duty cycles"""
+        configured = getattr(config, "control_watchdog_seconds", 20)
+        return max(float(configured), 3 * float(self.oven.time_step))
+
+    def check(self):
+        """one pass. returns True if the control loop looks healthy."""
+        age = time.monotonic() - self.oven.control_heartbeat
+        if age > self.limit():
+            if not self.stalled:
+                self.stalled = True
+                log.error(
+                    "WATCHDOG: control loop made no progress for %d seconds, forcing heater off"
+                    % (age)
+                )
+            # every pass, not just the first: cheap, and covers a pin
+            # write that failed the first time
+            self.oven.output.trip()
+            return False
+        if self.stalled:
+            self.stalled = False
+            log.error("WATCHDOG: control loop is running again")
+        sd_notify("WATCHDOG=1")
+        return True
+
+    def run(self):
+        while True:
+            try:
+                self.check()
+            except Exception:
+                log.error("watchdog check failed", exc_info=True)
+            time.sleep(self.interval)
 
 
 class Profile:
@@ -1625,7 +1945,7 @@ class Profile:
             # from; hold the final temperature instead of crashing
             return self.data[-1][1]
 
-        (prev_point, next_point) = self.get_surrounding_points(time)
+        prev_point, next_point = self.get_surrounding_points(time)
 
         dt = float(next_point[0] - prev_point[0])
         if dt == 0:
@@ -1673,7 +1993,14 @@ class PID:
         output = 0
         out4logs = 0
         dErr = 0
-        if error < (-1 * delta_to_c(config.pid_control_window)):
+        if not math.isfinite(error):
+            # NaN compares False to everything, so it would fall into the
+            # PID branch and produce a NaN output. never heat on it.
+            log.error(
+                "pid input not finite (setpoint=%r, ispoint=%r), heater off" % (setpoint, ispoint)
+            )
+            output = 0
+        elif error < (-1 * delta_to_c(config.pid_control_window)):
             log.info("kiln outside pid control window, max cooling")
             output = 0
             # it is possible to set self.iterm=0 here and also below
@@ -1700,7 +2027,9 @@ class PID:
             out4logs = output
             output = float(output / window_size)
 
-        self.lastErr = error
+        if math.isfinite(error):
+            # keep a NaN out of the next cycle's derivative term
+            self.lastErr = error
         self.lastNow = now
 
         # no active cooling

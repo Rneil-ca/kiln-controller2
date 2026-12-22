@@ -22,6 +22,7 @@ Alerts come in three tiers, shown most critical first in the panel:
 | `heat_rate_too_low` | Kiln not heating fast enough | The kiln fell too far behind its ramp and the run was aborted. Usually a failed element or a relay stuck open. |
 | `relay_stuck_on` | Relay stuck on | Elements commanded off but temperature keeps climbing -- the relay may be welded closed. |
 | `tc_failure` | Thermocouple failure | Lost thermocouple connection, a short circuit, an out-of-range cold junction, or too many read errors in a row. |
+| `tc_mismatch` | Thermocouples disagree | A second thermocouple is fitted and the two differ by more than `thermocouple_max_difference`. The run is aborted. |
 | `temp_implausible` | Implausible temperature reading | A reading jumped or flatlined in a way that suggests a failing sensor or loose wiring. |
 
 ### Warning -- the run is degraded but not lost
@@ -76,6 +77,7 @@ deltas are in your display scale:
 | relay_stuck_on | `relay_stuck_on_rise` within `relay_stuck_on_window` | 25 degree rise within 10 minutes while elements are off |
 | temp_implausible | `temp_implausible_jump` | 50 -- impossible change between two readings |
 | tc_failure | `tc_error_percent_limit` | 30 -- percent of failed reads per window |
+| tc_mismatch | `thermocouple_max_difference` | 100 -- degrees the two thermocouples may differ (needs `spi_cs2`) |
 | catch_up_stalled | `catch_up_stalled_minutes` | 15 -- minutes behind schedule before alerting |
 
 Delivery

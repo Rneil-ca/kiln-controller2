@@ -47,6 +47,9 @@ class StubOven:
     def shutdown(self):
         pass
 
+    def rearm(self):
+        pass
+
     def get_display_pidstats(self):
         return {"ispoint": 0, "setpoint": 0, "err": 0, "pid": 0, "p": 0, "i": 0, "d": 0}
 
@@ -2612,7 +2615,7 @@ def _real_output_with_fake_pin(monkeypatch):
     out = oven.Output()
     out.heat(0)
     assert out.heater.value is True
-    return types.SimpleNamespace(output=out, shutdown=out.shutdown)
+    return types.SimpleNamespace(output=out, shutdown=out.shutdown, rearm=out.rearm)
 
 
 def _patch_main(monkeypatch, serve):
@@ -3354,3 +3357,34 @@ def test_handle_storage_get_survives_malformed_file(monkeypatch, tmp_path):
     controller.handle_storage()
     assert [p["name"] for p in json.loads(ws.sent[0])] == ["good"]
     assert [p["name"] for p in json.loads(ws.sent[1])] == ["good"]  # still serving
+
+
+def test_exec_restart_turns_heater_off_before_execv(monkeypatch):
+    """execv skips atexit, so the pin must already be off when it runs"""
+    fake = _real_output_with_fake_pin(monkeypatch)
+    monkeypatch.setattr(controller, "oven", fake)
+    seen = {}
+
+    def fake_execv(path, argv):
+        seen["pin_at_exec"] = fake.output.heater.value
+        seen["argv"] = argv
+
+    monkeypatch.setattr(controller.os, "execv", fake_execv)
+    controller._exec_restart()
+    assert seen["pin_at_exec"] is False
+    assert seen["argv"][0] == controller.sys.executable
+
+
+def test_exec_restart_failure_releases_the_output_again(monkeypatch):
+    fake = _real_output_with_fake_pin(monkeypatch)
+    monkeypatch.setattr(controller, "oven", fake)
+
+    def failing_execv(path, argv):
+        raise OSError("exec failed")
+
+    monkeypatch.setattr(controller.os, "execv", failing_execv)
+    with pytest.raises(OSError):
+        controller._exec_restart()
+    # the process carries on, so the firing must be able to heat again
+    fake.output.heat(0)
+    assert fake.output.heater.value is True

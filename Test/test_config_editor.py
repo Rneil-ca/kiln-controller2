@@ -51,6 +51,14 @@ class StubOven:
     def abort_run(self):
         pass
 
+    def shutdown(self):
+        self.calls.append("shutdown")
+
+    def rearm(self):
+        self.calls.append("rearm")
+
+    calls = []
+
 
 class FakeConfigFinder:
     """meta-path finder so importlib.reload() can resolve a module that
@@ -287,8 +295,13 @@ def test_post_reload_error_rejected_config_restored(fake_config, spawn_log):
 
 def test_post_restart_greenlet_execs_process(fake_config, spawn_log, monkeypatch):
     execv_calls = []
+    controller.oven.calls.clear()
     monkeypatch.setattr(controller.gevent, "sleep", lambda secs: None)
-    monkeypatch.setattr(controller.os, "execv", lambda path, argv: execv_calls.append((path, argv)))
+    monkeypatch.setattr(
+        controller.os,
+        "execv",
+        lambda path, argv: execv_calls.append((path, argv, list(controller.oven.calls))),
+    )
     monkeypatch.setattr(controller.logging, "shutdown", lambda: None)
 
     out, resp = post_config({"config": edit_rate(CONFIG_TMPL, 2.5)})
@@ -299,6 +312,8 @@ def test_post_restart_greenlet_execs_process(fake_config, spawn_log, monkeypatch
 
     assert len(execv_calls) == 1
     assert execv_calls[0][0] == sys.executable
+    # the heater was forced off before the process image was replaced
+    assert execv_calls[0][2] == ["shutdown"]
 
 
 ########################################################################

@@ -4,6 +4,12 @@ Description=kiln-controller
 [Service]
 ExecStart=@REPO_DIR@/venv/bin/python @REPO_DIR@/kiln-controller.py
 WorkingDirectory=@REPO_DIR@
+# the controller pings the service watchdog only while its control loop is
+# making progress. if the loop hangs for this long systemd kills the
+# process, which releases the heater GPIO line. no Restart= on purpose:
+# an unattended kiln should not re-energise itself after a hang.
+WatchdogSec=30
+NotifyAccess=main
 
 [Install]
 WantedBy=multi-user.target

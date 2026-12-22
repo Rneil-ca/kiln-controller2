@@ -49,6 +49,12 @@ ALERTS = [
         "criticality": CRITICAL,
     },
     {
+        "id": "tc_mismatch",
+        "label": "Thermocouples disagree",
+        "description": "The two thermocouples differ by more than the configured limit, so at least one is wrong. The run was aborted.",
+        "criticality": CRITICAL,
+    },
+    {
         "id": "temp_implausible",
         "label": "Implausible temperature reading",
         "description": "A reading jumped or flatlined in a way that suggests a failing sensor or loose wiring.",

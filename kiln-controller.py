@@ -1971,11 +1971,26 @@ def api_config_editor_save():
             sys.stdout.flush()
             sys.stderr.flush()
             logging.shutdown()
-            os.execv(sys.executable, [sys.executable] + sys.argv)
+            _exec_restart()
 
         gevent.spawn(_do_restart)
         log.info("process restart scheduled")
     return response
+
+
+def _exec_restart():
+    """replace this process with a fresh copy of itself. execv skips the
+    atexit handlers, so the heater is forced off explicitly first: with
+    the PID at full power the pin would otherwise be left on for as long
+    as the GPIO library keeps its last level across the exec. if the exec
+    fails the process carries on, so the output is released again."""
+    oven.shutdown()
+    try:
+        os.execv(sys.executable, [sys.executable] + sys.argv)
+    except BaseException:
+        log.error("restart failed, carrying on without it", exc_info=True)
+        oven.rearm()
+        raise
 
 
 @app.get("/api/alerts")

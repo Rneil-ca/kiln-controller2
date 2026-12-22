@@ -86,6 +86,11 @@ try:
     spi_miso = board.D27  # spi Microcomputer In Serial Out
     spi_cs = board.D22  # spi Chip Select
     spi_mosi = board.D10  # spi Microcomputer Out Serial In (not connected)
+    # OPTIONAL second thermocouple, used only as a cross-check (see
+    # thermocouple_max_difference below). a second breakout of the same type
+    # shares the SPI wires above and only needs its own chip select pin.
+    # uncomment and set the pin it is wired to:
+    # spi_cs2 = board.D5  # spi Chip Select of the second thermocouple
     gpio_heat = board.D23  # output that controls relay
     gpio_heat_invert = False  # invert the output state
 except (NotImplementedError, AttributeError):
@@ -203,6 +208,17 @@ emergency_heat_rate_window = 22.5  # minutes
 # temperature. simulated sensors are never stale. set to 0 to disable.
 emergency_stale_reading_seconds = 30
 
+# control loop watchdog (real ovens only). the thread that switches the
+# relay can get stuck (a blocked disk write, a hung log handler, a lock)
+# and when it does it cannot switch anything off, including a heater that
+# is on at full power. a separate watchdog thread forces the relay off if
+# the control loop makes no progress for this many seconds, and the
+# interrupted firing is ended once the loop runs again. never less than
+# 3 x sensor_time_wait. when run as a systemd service with WatchdogSec set
+# (see lib/init/kiln-controller.service) the process is also killed by
+# systemd if the loop stays stuck. set to 0 to disable.
+control_watchdog_seconds = 20
+
 # the PID auto-tuner (web interface) drives the relay itself and is not
 # covered by the emergency checks above, so it has its own limit: a tune
 # (heating plus cooling) that runs longer than this many minutes is
@@ -228,6 +244,23 @@ pid_control_window = 10  # degrees
 # set set this offset to -4 to compensate.  This probably means you have a
 # cheap thermocouple.  Invest in a better thermocouple.
 thermocouple_offset = 0
+
+# second thermocouple (only if spi_cs2 is set above). the first one still
+# does all the controlling; the second one watches it. if they differ by more
+# than this many degrees (display scale) the firing is aborted and a
+# tc_mismatch alert is sent. a second thermocouple that stops reading or
+# reports too many errors also aborts the firing, because it can no longer
+# vouch for the first. the emergency_shutoff_temp applies to whichever of
+# the two reads hotter. thermocouple_offset applies to the first one only.
+# set to 0 to only monitor the second one's health, not the difference.
+# pick a value wide enough that a normal ramp does not trip it: the two
+# probes sit in different places in the kiln.
+thermocouple_max_difference = 100
+# keep firing (and just alert) when they disagree
+ignore_tc_mismatch = False
+# MAX31856 only: type of the second thermocouple, if different from the
+# first. uncomment to use it.
+# thermocouple_type_2 = adafruit_max31856.ThermocoupleType.K
 
 # number of samples of temperature to take over each duty cycle.
 # The larger the number, the more load on the board. K type
