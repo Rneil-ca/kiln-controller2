@@ -615,6 +615,7 @@ def test_get_config():
         "kwh_rate",
         "currency_type",
         "github_sharing_enabled",
+        "thermocouple_max_difference",
         "version",
     }
     assert d["kwh_rate"] == config.kwh_rate

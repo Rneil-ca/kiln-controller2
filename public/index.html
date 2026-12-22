@@ -68,6 +68,7 @@
      <div class="heading-temps">
       <span class="time-left"><span class="info-label">Set Point</span>&nbsp;<span class="info-value" id="overview_target">--</span><span class="temp-unit"></span></span>
       <span class="time-left"><span class="info-label">Actual</span>&nbsp;<span class="info-value" id="overview_temp">--</span><span class="temp-unit"></span></span>
+      <span class="time-left tc2-only" id="overview_tc2" style="display:none"><span class="info-label">TC2</span>&nbsp;<span class="info-value" id="overview_temp2">--</span><span class="temp-unit"></span>&nbsp;<span class="info-label">Diff</span>&nbsp;<span class="info-value" id="overview_tcdiff">--</span><span class="temp-unit"></span></span>
      </div>
     </div>
      <div class="panel-body">
@@ -247,6 +248,14 @@
      <div class="stat-cell">
       <div class="stat-top">temp <span class="temp-unit"></span></div>
       <div class="stat-bottom" id="temp">--</div>
+     </div>
+     <div class="stat-cell tc2-only" id="temp2-cell" style="display:none">
+      <div class="stat-top">temp 2 <span class="temp-unit"></span></div>
+      <div class="stat-bottom" id="temp2">--</div>
+     </div>
+     <div class="stat-cell tc2-only" id="tcdiff-cell" style="display:none">
+      <div class="stat-top">diff <span class="temp-unit"></span></div>
+      <div class="stat-bottom" id="tcdiff">--</div>
      </div>
      <div class="stat-cell">
       <div class="stat-top">target <span class="temp-unit"></span></div>

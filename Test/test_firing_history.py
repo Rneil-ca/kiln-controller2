@@ -109,3 +109,63 @@ def test_history_unknown_firing_is_404(monkeypatch, tmp_path):
     )
     resp = controller.api_history()
     assert resp.status_code == 404
+
+
+def _history_with_temp2(monkeypatch, tmp_path, temps2):
+    from firing_db import FiringDb
+
+    path = str(tmp_path / "t2.db")
+    db = FiringDb(path, prune_on_start=False)
+    for n, temp2 in enumerate(temps2):
+        db.record_state(
+            {
+                "runtime": n * 2,
+                "temperature": 100.0 + n,
+                "temperature2": temp2,
+                "target": 200.0,
+                "state": "RUNNING",
+                "heat": 1.0,
+                "totaltime": 100.0,
+                "cost": 0.1,
+                "heat_rate": 50.0,
+                "catching_up": False,
+                "temp_errors": 0,
+                "profile": "cone-05",
+                "run_id": 1,
+                "pidstats": {"time": 1700000001.0 + n},
+                "run_started": 1700000000.0,
+            }
+        )
+    db.close()
+    _use_db(monkeypatch, path)
+    monkeypatch.setattr(
+        controller.bottle,
+        "request",
+        types.SimpleNamespace(query={"run_started": str(1700000000.0)}),
+    )
+    return json.loads(controller.api_history())
+
+
+def test_history_carries_the_second_thermocouple(monkeypatch, tmp_path):
+    payload = _history_with_temp2(monkeypatch, tmp_path, [150.126, None, 152.0])
+    assert "t2" in payload["cols"]
+    i = payload["cols"].index("t2")
+    assert [row[i] for row in payload["rows"]] == [150.13, None, 152.0]  # rounded, gaps kept
+
+
+def test_history_t2_is_null_for_a_single_thermocouple_firing(monkeypatch, tmp_path):
+    payload = _history_with_temp2(monkeypatch, tmp_path, [None, None])
+    i = payload["cols"].index("t2")
+    assert [row[i] for row in payload["rows"]] == [None, None]
+
+
+def test_history_rows_always_match_the_column_list(monkeypatch, tmp_path):
+    payload = _history_with_temp2(monkeypatch, tmp_path, [1.0, None])
+    assert all(len(row) == len(payload["cols"]) for row in payload["rows"])
+    # the original columns did not move: new ones are only ever appended
+    assert payload["cols"][:23] == [
+        "t", "td", "sp", "isp", "err", "ed", "p", "i", "d", "kp", "ki", "kd",
+        "pid", "out", "rt", "temp", "tgt", "heat", "tt", "cost", "hr", "cu", "te",
+    ]  # fmt: skip
+    temp = payload["cols"].index("temp")
+    assert [row[temp] for row in payload["rows"]] == [100.0, 101.0]

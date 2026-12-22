@@ -61,5 +61,10 @@ Notes
   are compared as the sensors report them.
 - The second reading is available as `temperature2` in the status sent over
   the websocket and API.
+- It is recorded with every sample in `db/firings.db` (column `temp2`), so the
+  overview graph's second line is rebuilt from the database when the page is
+  reloaded or reconnects. A database from an earlier version gets the column
+  added in place; existing firings are kept. Firings made without a second
+  thermocouple simply have no second line. The CSV export does not include it.
 - A mismatch only stops the controller. It cannot cut power if the relay is
   stuck closed, so keep an independent hardware over-temperature cutoff.

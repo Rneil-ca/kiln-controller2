@@ -371,6 +371,14 @@ body {
     gap: 20px;
 }
 
+/* with a second thermocouple the temperatures wrap onto a second row */
+#overview_heading.has-tc2 .heading-temps {
+    grid-column: 1 / -1;
+    justify-self: end;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+}
+
 .panel-heading .time-left .info-label {
     color: var(--heading-time-label);
 }
@@ -627,6 +635,24 @@ body {
 
 #temp-stats .stat-cell:last-child .stat-bottom {
     color: #9cb310;
+}
+
+/* second thermocouple: the difference turns amber as it nears the abort
+   limit and red once it is past 90% of it */
+#temp-stats #temp2 {
+    color: #6ec6ff;
+}
+
+.tc-diff-warn {
+    color: #ffb14e !important;
+}
+
+.tc-diff-bad {
+    color: #ff5252 !important;
+}
+
+#overview_tc2 #overview_temp2 {
+    color: #6ec6ff;
 }
 
 #error-stats .stat-bottom {

@@ -589,6 +589,7 @@ HISTORY_COLS = [
     "hr",
     "cu",
     "te",
+    "t2",
 ]
 
 
@@ -599,7 +600,7 @@ def _setup_history_context(js):
     js.eval(extract_function(src, "mergeHistory"))
     js.eval(extract_function(src, "backfillHistory"))
     js.eval("var all = [];")
-    js.eval("var graph = { live: { data: [] } };")
+    js.eval("var graph = { live: { data: [] }, live2: { data: [] } };")
     js.eval("var last_sample_time = -Infinity;")
     js.eval("var history_seq = 0;")
     js.eval("var history_loaded_for = null;")
@@ -619,8 +620,9 @@ def _setup_history_context(js):
     js.eval("showGrowl = function(m) { growls.push(m); };")
 
 
-def _history_row(t, rt, temp, err=1.0, out=0.5):
+def _history_row(t, rt, temp, err=1.0, out=0.5, temp2=None):
     row = [None] * len(HISTORY_COLS)
+    row[HISTORY_COLS.index("t2")] = temp2
     row[HISTORY_COLS.index("t")] = t
     row[HISTORY_COLS.index("rt")] = rt
     row[HISTORY_COLS.index("temp")] = temp
@@ -800,7 +802,9 @@ def _setup_update_profile_context(js):
         'var profiles = [{ name: "bisque", data: [[0, 65], [3600, 1000]] },'
         ' { name: "glaze", data: [[0, 65], [3600, 1500]] }];'
     )
-    js.eval("var graph = { profile: { data: [] }, live: { data: [] } };")
+    js.eval(
+        "var graph = { profile: { data: [] }, live: { data: [] }, live2: { data: [] } };"
+    )
     js.eval("function syncChartData() {}")
     js.eval("function updateAxis() {}")
     js.eval("function updateProfileTable() {}")
@@ -943,7 +947,7 @@ def test_run_is_not_sent_while_a_firing_is_running(js):
     js.eval(
         "var sent = []; var cleared = 0; var selected_profile = 0;"
         'var profiles = [{"name": "glaze", "data": []}];'
-        "var graph = {live: {data: [1, 2]}};"
+        "var graph = {live: {data: [1, 2]}, live2: {data: [3]}};"
         "function syncChartData() {} function updateAxis() {}"
         "function clear_persisted_all() { cleared++; }"
         "var ws_control = {send: function(m) { sent.push(m); }};"
@@ -1717,7 +1721,8 @@ def test_overview_readouts_are_followed_by_a_unit_label(readout_id):
 def test_temp_stat_box_labels_carry_a_unit():
     html = _index_html()
     box = html[html.index('id="temp-stats"') : html.index('id="error-stats"')]
-    assert box.count('class="temp-unit"') == 2
+    # temp, target, and the two cells shown only with a second thermocouple
+    assert box.count('class="temp-unit"') == 4
 
 
 def test_tuner_target_label_does_not_hard_code_fahrenheit():
@@ -1762,3 +1767,197 @@ def test_firing_csv_download_warns_and_ignores_repeat_clicks(js):
     assert js.eval("growls.length") == 2
     assert "Building" in js.eval("growls[0]")
     assert "already" in js.eval("growls[1]")
+
+
+########################################################################
+# second thermocouple readouts
+########################################################################
+
+TC2_IDS = ["overview_tc2", "temp2-cell", "tcdiff-cell"]
+
+
+def _tc2_page(js, limit=100):
+    """fake DOM with every element the second-thermocouple readout touches"""
+    src = open(JS_PATH).read()
+    js.eval(
+        "var els = {};"
+        "['overview_tc2','temp2-cell','tcdiff-cell','overview_temp2','temp2',"
+        "'overview_tcdiff','tcdiff'].forEach(function(id) {"
+        "  els[id] = {style: {display: ''}, innerHTML: '', className: ''}; });"
+        "var heading_classes = {};"
+        "els['overview_heading'] = {classList: {toggle: function(name, on) {"
+        "  heading_classes[name] = on; }}};"
+        "var document = {getElementById: function(id) { return els[id] || null; }};"
+        "var tc_max_difference = %d;" % limit
+    )
+    js.eval("function rnd(n) { return Number(n).toFixed(2); }")
+    js.eval(extract_function(src, "updateSecondThermocouple"))
+
+
+def _field(js, element, field):
+    return js.eval("els['%s'].%s" % (element, field))
+
+
+def test_second_thermocouple_hidden_when_the_oven_does_not_report_one(js):
+    _tc2_page(js)
+    js.eval("updateSecondThermocouple(1000, undefined)")
+    assert [_field(js, i, "style.display") for i in TC2_IDS] == ["none"] * 3
+
+
+def test_header_gets_room_for_the_extra_readouts_only_when_needed(js):
+    _tc2_page(js)
+    js.eval("updateSecondThermocouple(1000, 1010)")
+    assert js.eval("heading_classes['has-tc2']") is True
+    js.eval("updateSecondThermocouple(1000, undefined)")
+    assert js.eval("heading_classes['has-tc2']") is False
+
+
+def test_second_thermocouple_shown_with_both_readings_and_the_difference(js):
+    _tc2_page(js)
+    js.eval("updateSecondThermocouple(1000, 1030.5)")
+    assert [_field(js, i, "style.display") for i in TC2_IDS] == [""] * 3
+    assert _field(js, "overview_temp2", "innerHTML") == "1030.50"
+    assert _field(js, "temp2", "innerHTML") == "1030.50"
+    assert _field(js, "overview_tcdiff", "innerHTML") == "30.50"
+    assert _field(js, "tcdiff", "innerHTML") == "30.50"
+
+
+def test_second_thermocouple_unreadable_shows_dashes_not_nan(js):
+    _tc2_page(js)
+    js.eval("updateSecondThermocouple(1000, null)")
+    assert _field(js, "temp2", "innerHTML") == "--"
+    assert _field(js, "tcdiff", "innerHTML") == "--"
+    assert [_field(js, i, "style.display") for i in TC2_IDS] == [""] * 3
+
+
+@pytest.mark.parametrize(
+    "diff,expected",
+    [
+        (10, ""),
+        (59, ""),
+        (60, "tc-diff-warn"),
+        (89, "tc-diff-warn"),
+        (90, "tc-diff-bad"),
+        (250, "tc-diff-bad"),
+    ],
+)
+def test_difference_warns_as_it_nears_the_abort_limit(js, diff, expected):
+    _tc2_page(js, limit=100)
+    js.eval("updateSecondThermocouple(1000, %d)" % (1000 + diff))
+    assert _field(js, "tcdiff", "className") == expected
+
+
+def test_difference_warning_clears_again_and_keeps_other_classes(js):
+    _tc2_page(js, limit=100)
+    js.eval("els['tcdiff'].className = 'extra';")
+    js.eval("updateSecondThermocouple(1000, 1095)")
+    assert _field(js, "tcdiff", "className") == "extra tc-diff-bad"
+    js.eval("updateSecondThermocouple(1000, 1005)")
+    assert _field(js, "tcdiff", "className") == "extra"
+
+
+def test_no_warning_colours_when_the_comparison_is_off(js):
+    _tc2_page(js, limit=0)
+    js.eval("updateSecondThermocouple(1000, 2000)")
+    assert _field(js, "tcdiff", "className") == ""
+
+
+def test_second_thermocouple_cells_start_hidden_and_before_the_target():
+    html = _index_html()
+    assert html.count("tc2-only") == 3
+    for element_id in TC2_IDS:
+        assert re.search(r'id="%s"[^>]*style="display:none"' % element_id, html)
+    box = html[html.index('id="temp-stats"') : html.index('id="error-stats"')]
+    assert box.index('id="tcdiff"') < box.index('id="target"')  # target stays last
+
+
+def test_status_handler_feeds_the_second_thermocouple_readout_and_graph():
+    src = open(JS_PATH).read()
+    handler = src[src.index("ws_status.onmessage") :]
+    assert "updateSecondThermocouple(x.temperature, x.temperature2)" in handler
+    # carries the sample time so a history backfill can tell what it covers
+    assert "graph.live2.data.push([x.runtime, x.temperature2, _st])" in handler
+
+
+def test_second_line_is_cleared_wherever_the_live_line_is():
+    src = open(JS_PATH).read()
+    assert src.count("graph.live.data = [];") == src.count("graph.live2.data = [];")
+
+
+########################################################################
+# second thermocouple history (backfill of the second graph line)
+########################################################################
+
+
+def test_history_entry_carries_the_second_thermocouple_point(js):
+    _setup_history_context(js)
+    js.eval("var cols = %s;" % json.dumps(HISTORY_COLS))
+    row = _history_row(1700000001.0, 10, 100.0, temp2=112.5)
+    js.eval("var h = historyEntryFromRow(cols, %s);" % json.dumps(row))
+    assert js.eval("JSON.stringify(h.live2)") == "[10,112.5,1700000001]"
+
+
+def test_history_entry_without_a_second_reading_has_no_point(js):
+    _setup_history_context(js)
+    js.eval("var cols = %s;" % json.dumps(HISTORY_COLS))
+    js.eval("var h = historyEntryFromRow(cols, %s);" % json.dumps(_history_row(1.0, 10, 100.0)))
+    assert js.eval("h.live2") is None
+
+
+def test_history_entry_from_a_server_without_the_column(js):
+    """an older server sends no t2 column at all"""
+    _setup_history_context(js)
+    old_cols = [c for c in HISTORY_COLS if c != "t2"]
+    row = [None] * len(old_cols)
+    row[old_cols.index("rt")] = 10
+    row[old_cols.index("temp")] = 100.0
+    js.eval("var cols = %s;" % json.dumps(old_cols))
+    js.eval("var h = historyEntryFromRow(cols, %s);" % json.dumps(row))
+    assert js.eval("h.live2") is None
+    assert js.eval("JSON.stringify(h.live)") == "[10,100,null]"
+
+
+def test_merge_history_rebuilds_the_second_line(js):
+    _setup_history_context(js)
+    js.eval("var cols = %s;" % json.dumps(HISTORY_COLS))
+    rows = [
+        _history_row(1700000001.0, 10, 100.0, temp2=110.0),
+        _history_row(1700000003.0, 12, 102.0, temp2=None),  # unreadable moment: a gap
+        _history_row(1700000005.0, 14, 104.0, temp2=114.0),
+    ]
+    js.eval("var rows = %s;" % json.dumps(rows))
+    js.eval("mergeHistory(cols, rows)")
+    assert json.loads(js.eval("JSON.stringify(graph.live2.data)")) == [
+        [10, 110.0, 1700000001],
+        [14, 114.0, 1700000005],
+    ]
+    assert js.eval("graph.live.data.length") == 3
+
+
+def test_merge_history_replaces_stale_second_line_points(js):
+    """points already covered by the snapshot are dropped, not doubled"""
+    _setup_history_context(js)
+    js.eval("var cols = %s;" % json.dumps(HISTORY_COLS))
+    js.eval("graph.live2.data = [[10, 110.0, 1700000001.0]];")  # arrived live earlier
+    rows = [_history_row(1700000001.0, 10, 100.0, temp2=110.0)]
+    js.eval("var rows = %s;" % json.dumps(rows))
+    js.eval("mergeHistory(cols, rows)")
+    assert js.eval("graph.live2.data.length") == 1
+
+
+def test_merge_history_keeps_second_line_points_newer_than_the_snapshot(js):
+    _setup_history_context(js)
+    js.eval("var cols = %s;" % json.dumps(HISTORY_COLS))
+    js.eval("graph.live2.data = [[20, 120.0, 1700000009.0]];")  # live tick after the snapshot
+    rows = [_history_row(1700000001.0, 10, 100.0, temp2=110.0)]
+    js.eval("var rows = %s;" % json.dumps(rows))
+    js.eval("mergeHistory(cols, rows)")
+    assert js.eval("JSON.stringify(graph.live2.data.map(function(p) { return p[1]; }))") == "[110,120]"
+
+
+def test_merge_history_leaves_the_second_line_empty_without_one(js):
+    _setup_history_context(js)
+    js.eval("var cols = %s;" % json.dumps(HISTORY_COLS))
+    js.eval("var rows = [%s];" % json.dumps(_history_row(1700000001.0, 10, 100.0)))
+    js.eval("mergeHistory(cols, rows)")
+    assert js.eval("graph.live2.data.length") == 0

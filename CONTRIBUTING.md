@@ -24,6 +24,8 @@ The project uses [uv](https://docs.astral.sh/uv/) for dependency management with
    source venv/bin/activate
    ```
 
+
+
 ### Using pip + venv (alternative)
 
 1. Clone and enter the repository:

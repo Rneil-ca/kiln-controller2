@@ -7,7 +7,10 @@ var backlog_profile_name = null;
 var oven_status = null;
 var graph = {
     profile: { label: "Profile", data: [], color: "#75890c", draggable: false, visible: true },
-    live: { label: "Live", data: [], color: "#ffffff", draggable: false, visible: true }
+    live: { label: "Live", data: [], color: "#ffffff", draggable: false, visible: true },
+    // second thermocouple: [runtime, temp, time] like live, backfilled
+    // from the firing history (column t2) when one is fitted
+    live2: { data: [] }
 };
 var profiles = [];
 var selected_profile = 0;
@@ -26,6 +29,7 @@ var remote_profiles = [];
 
 var PROFILE_DS = 0;
 var LIVE_DS = 1;
+var LIVE2_DS = 2;  // second thermocouple, only when one is fitted
 
 var chart = null;
 
@@ -158,7 +162,11 @@ function historyEntryFromRow(cols, row) {
         temp_errors: v('te')
     };
     if (cu) { detail.catchingup = ispoint; }
-    return { live: [v('rt'), v('temp'), t], detail: detail };
+    // second thermocouple point, null when the row has none (one
+    // thermocouple, or a server that predates the column)
+    var t2 = v('t2');
+    var live2 = (t2 === null || t2 === undefined) ? null : [v('rt'), t2, t];
+    return { live: [v('rt'), v('temp'), t], detail: detail, live2: live2 };
 }
 
 function mergeHistory(cols, rows) {
@@ -167,6 +175,7 @@ function mergeHistory(cols, rows) {
     // points (already covered by the snapshot) are dropped; live
     // points newer than the snapshot are kept after it.
     var fresh = [];
+    var fresh2 = [];
     var added = 0;
     var maxT = last_sample_time;
     var snapMax = -Infinity;
@@ -174,6 +183,7 @@ function mergeHistory(cols, rows) {
     for (i = 0; i < rows.length; i++) {
         h = historyEntryFromRow(cols, rows[i]);
         fresh.push(h.live);
+        if (h.live2) { fresh2.push(h.live2); }
         if (h.detail.time !== null && h.detail.time !== undefined &&
                 h.detail.time > last_sample_time) {
             all.push(h.detail);
@@ -193,6 +203,15 @@ function mergeHistory(cols, rows) {
         }
     }
     graph.live.data = fresh.concat(tail);
+    // same for the second thermocouple's line
+    var tail2 = [];
+    for (i = 0; i < graph.live2.data.length; i++) {
+        var p2 = graph.live2.data[i];
+        if (p2.length < 3 || p2[2] === null || p2[2] === undefined || p2[2] > snapMax) {
+            tail2.push(p2);
+        }
+    }
+    graph.live2.data = fresh2.concat(tail2);
     last_sample_time = maxT;
     if (added) { persist_all(); }
     syncChartData();
@@ -428,6 +447,7 @@ function themeColors() {
         grid: light ? 'rgba(40,38,34,0.14)' : 'rgba(216,211,197,0.2)',
         gridDim: light ? 'rgba(40,38,34,0.1)' : 'rgba(216,211,197,0.15)',
         live: light ? '#4a4640' : '#ffffff',
+        live2: light ? '#1f78b4' : '#6ec6ff',
         liveFill: light ? 'rgba(0,0,0,0.06)' : 'rgba(255,255,255,0.18)'
     };
 }
@@ -439,6 +459,10 @@ function applyChartTheme() {
         if (ds[LIVE_DS]) {
             ds[LIVE_DS].borderColor = tc.live;
             ds[LIVE_DS].backgroundColor = tc.liveFill;
+        }
+        if (ds[LIVE2_DS]) {
+            ds[LIVE2_DS].borderColor = tc.live2;
+            ds[LIVE2_DS].backgroundColor = tc.live2;
         }
         chart.options.scales.x.ticks.color = tc.axis;
         chart.options.scales.y.ticks.color = tc.axis;
@@ -508,6 +532,21 @@ function createChart() {
                     spanGaps: true,
                     tension: 0,
                     dragData: false
+                },
+                {
+                    label: 'Thermocouple 2',
+                    data: [],
+                    order: 1,
+                    borderColor: tc.live2,
+                    backgroundColor: tc.live2,
+                    borderWidth: 1.5,
+                    pointRadius: 0,
+                    showLine: true,
+                    fill: false,
+                    spanGaps: true,
+                    tension: 0,
+                    dragData: false,
+                    hidden: true
                 }
             ]
         },
@@ -560,6 +599,8 @@ function syncChartData() {
     var ds = chart.data.datasets;
     ds[PROFILE_DS].data = graph.profile.data.map(function(p) { return { x: p[0], y: p[1] }; });
     ds[LIVE_DS].data = graph.live.data.map(function(p) { return { x: p[0], y: p[1] }; });
+    ds[LIVE2_DS].data = graph.live2.data.map(function(p) { return { x: p[0], y: p[1] }; });
+    ds[LIVE2_DS].hidden = !graph.live.visible || graph.live2.data.length === 0;
     chart.update('none');
 }
 
@@ -579,7 +620,7 @@ function yStep(max) {
 
 function updateAxis() {
     var minX = Infinity, maxX = 0, maxY = 0;
-    var allpts = graph.profile.data.concat(graph.live.data);
+    var allpts = graph.profile.data.concat(graph.live.data, graph.live2.data);
     for (var i = 0; i < allpts.length; i++) {
         if (allpts[i][0] > maxX) { maxX = allpts[i][0]; }
         if (allpts[i][0] < minX) { minX = allpts[i][0]; }
@@ -648,6 +689,7 @@ function setEditMode(on) {
            var firing_name = running_profile_name || backlog_profile_name;
            if (profiles[id].name !== firing_name) {
                graph.live.data = [];
+               graph.live2.data = [];
            }
        }
        syncChartData();
@@ -701,6 +743,47 @@ function setEditMode(on) {
         }[state] || { label: state || 'Idle', color: 'secondary' };
         badge.className = 'badge overview-status text-bg-' + status.color;
         badge.innerHTML = status.label;
+    }
+
+    // second thermocouple readouts. shown only while the oven reports a
+    // temperature2 (so a kiln with one thermocouple looks as before). the
+    // difference warns as it nears thermocouple_max_difference, the limit
+    // at which the firing is aborted.
+    var tc_max_difference = 0;
+
+    function updateSecondThermocouple(temperature, temperature2)
+    {
+        var show = temperature2 !== undefined;
+        var ids = ['overview_tc2', 'temp2-cell', 'tcdiff-cell'];
+        for (var i = 0; i < ids.length; i++) {
+            var el = document.getElementById(ids[i]);
+            if (el) { el.style.display = show ? '' : 'none'; }
+        }
+        // four readouts do not fit the right-hand column of the header:
+        // let the temperatures take a row of their own
+        var heading = document.getElementById('overview_heading');
+        if (heading && heading.classList) { heading.classList.toggle('has-tc2', show); }
+        if (!show) { return; }
+        var have = temperature2 !== null && temperature !== undefined && temperature !== null;
+        var diff = have ? Math.abs(temperature - temperature2) : null;
+        var t2 = (temperature2 === null) ? '--' : rnd(temperature2);
+        var d = (diff === null) ? '--' : rnd(diff);
+        ['overview_temp2', 'temp2'].forEach(function(id) {
+            var el = document.getElementById(id);
+            if (el) { el.innerHTML = t2; }
+        });
+        ['overview_tcdiff', 'tcdiff'].forEach(function(id) {
+            var el = document.getElementById(id);
+            if (!el) { return; }
+            el.innerHTML = d;
+            var cls = '';
+            if (diff !== null && tc_max_difference > 0) {
+                if (diff >= tc_max_difference * 0.9) { cls = 'tc-diff-bad'; }
+                else if (diff >= tc_max_difference * 0.6) { cls = 'tc-diff-warn'; }
+            }
+            el.className = el.className.replace(/\btc-diff-(warn|bad)\b/g, '').trim();
+            if (cls) { el.className = (el.className + ' ' + cls).trim(); }
+        });
     }
 
     function updateOverviewTemps(temperature, target)
@@ -846,6 +929,7 @@ function runTask()
     }
 
     graph.live.data = [];
+    graph.live2.data = [];
     syncChartData();
     updateAxis();
 
@@ -982,6 +1066,7 @@ function toggleLive()
 {
     graph.live.visible = !graph.live.visible;
     chart.data.datasets[LIVE_DS].hidden = !graph.live.visible;
+    chart.data.datasets[LIVE2_DS].hidden = !graph.live.visible || graph.live2.data.length === 0;
     chart.update('none');
 }
 
@@ -2706,6 +2791,9 @@ function init()
                 if (_is_new_sample) {
                     if (_st !== null && _st !== undefined && _st > last_sample_time) { last_sample_time = _st; }
                     graph.live.data.push([x.runtime, x.temperature, _st]);
+                    if (x.temperature2 !== undefined && x.temperature2 !== null) {
+                        graph.live2.data.push([x.runtime, x.temperature2, _st]);
+                    }
                     syncChartData();
                     updateAxis();
                 }
@@ -2745,6 +2833,7 @@ function init()
         if (_ovTemp !== undefined || _ovTarget !== undefined) {
             updateOverviewTemps(_ovTemp, _ovTarget);
         }
+        updateSecondThermocouple(x.temperature, x.temperature2);
 
         // tuning feed
         if (x.pidstats && x.pidstats.time) {
@@ -2830,6 +2919,7 @@ function init()
         time_scale_profile = x.time_scale_profile;
         kwh_rate = x.kwh_rate;
         currency_type = x.currency_type;
+        tc_max_difference = x.thermocouple_max_difference || 0;
         renderAppVersion(x.version);
 
         if (temp_scale == "c") {temp_scale_display = "C";} else {temp_scale_display = "F";}

@@ -1308,6 +1308,7 @@ HISTORY_COLS = [
     "hr",
     "cu",
     "te",
+    "t2",
 ]
 # short column -> flat sample column (pid loop terms live in
 # samples now; sp/isp map to target/temp; kp/ki/kd/totaltime come
@@ -1338,6 +1339,7 @@ _HISTORY_SAMPLE_KEYS = (
     "heat_rate",
     "catching_up",
     "temp_errors",
+    "temp2",
 )
 
 
@@ -1453,7 +1455,7 @@ def api_history():
         srows = db._con.execute(
             "SELECT t, dt, err, ed, p, i, d, pid, out,"
             " runtime, temp, target, heat, cost, heat_rate,"
-            " catching_up, temp_errors"
+            " catching_up, temp_errors, temp2"
             " FROM samples WHERE firing_id = ? ORDER BY id",
             (frow[0],),
         ).fetchall()
@@ -1487,6 +1489,7 @@ def api_history():
                 "heat_rate": srow[14],
                 "catching_up": srow[15],
                 "temp_errors": srow[16],
+                "temp2": srow[17],
             }
             rows.append(_history_row(pid, sample))
         return json.dumps(
@@ -2936,6 +2939,7 @@ def get_config():
             "kwh_rate": config.kwh_rate,
             "currency_type": config.currency_type,
             "github_sharing_enabled": bool(_repo_owner_repo()),
+            "thermocouple_max_difference": getattr(config, "thermocouple_max_difference", 0),
         }
     )
 

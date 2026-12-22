@@ -66,6 +66,7 @@ def test_schema_is_flat_and_deduped(tmp_path):
         "d",
         "pid",
         "out",
+        "temp2",
     }
     db.close()
 
@@ -284,3 +285,75 @@ def test_idle_state_with_stale_stamp_stays_unattached(tmp_path):
         1,
     )
     db.close()
+
+
+########################################################################
+# second thermocouple (temp2)
+########################################################################
+
+
+def _temp2_values(path):
+    con = sqlite3.connect(path)
+    try:
+        return [r[0] for r in con.execute("SELECT temp2 FROM samples ORDER BY id").fetchall()]
+    finally:
+        con.close()
+
+
+def test_temp2_is_recorded_when_the_oven_reports_it(tmp_path):
+    db = FiringDb(str(tmp_path / "t.db"), prune_on_start=False)
+    state = make_state(1700000000.0)
+    state["temperature2"] = 123.5
+    assert db.record_state(state)
+    db.close()
+    assert _temp2_values(db.path) == [123.5]
+
+
+def test_temp2_is_null_without_a_second_thermocouple(tmp_path):
+    db = FiringDb(str(tmp_path / "t.db"), prune_on_start=False)
+    assert db.record_state(make_state(1700000000.0))  # no temperature2 key
+    state = make_state(1700000000.0)
+    state["temperature2"] = None  # sensor momentarily unreadable
+    assert db.record_state(state)
+    db.close()
+    assert _temp2_values(db.path) == [None, None]
+
+
+def test_existing_database_gets_the_column_without_losing_firings(tmp_path):
+    """a database from before temp2 existed is upgraded in place"""
+    from firing_db import SCHEMA_FIRINGS, SCHEMA_SAMPLES
+
+    path = str(tmp_path / "old.db")
+    con = sqlite3.connect(path)
+    con.execute(SCHEMA_FIRINGS)
+    con.execute(SCHEMA_SAMPLES.replace(",\n    temp2 REAL", ""))  # the previous layout
+    con.execute("INSERT INTO firings (profile, run_started, totaltime) VALUES ('old', 1.0, 10)")
+    con.execute(
+        "INSERT INTO samples (firing_id, t, runtime, temp, target) VALUES (1, 5.0, 1, 100.0, 200.0)"
+    )
+    con.commit()
+    assert "temp2" not in _columns(con, "samples")
+    con.close()
+
+    db = FiringDb(path, prune_on_start=False)
+    state = make_state(2.0)
+    state["temperature2"] = 77.0
+    assert db.record_state(state)
+    db.close()
+
+    con = sqlite3.connect(path)
+    assert "temp2" in _columns(con, "samples")
+    assert con.execute("SELECT profile FROM firings WHERE id = 1").fetchone() == ("old",)
+    rows = con.execute("SELECT temp, temp2 FROM samples ORDER BY id").fetchall()
+    con.close()
+    assert rows == [(100.0, None), (100.0, 77.0)]  # old sample kept, new one has temp2
+
+
+def test_reopening_an_upgraded_database_is_a_noop(tmp_path):
+    path = str(tmp_path / "t.db")
+    FiringDb(path, prune_on_start=False).close()
+    FiringDb(path, prune_on_start=False).close()  # must not try to add the column twice
+    con = sqlite3.connect(path)
+    cols = [r[1] for r in con.execute("PRAGMA table_info(samples)").fetchall()]
+    con.close()
+    assert cols.count("temp2") == 1

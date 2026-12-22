@@ -12,8 +12,10 @@ Layout (db/firings.db), normalized so nothing is stored twice:
   samples(id, firing_id -> firings.id,
           t, runtime, temp, target, state, heat, cost, heat_rate,
           catching_up, temp_errors,
-          dt, err, ed, p, i, d, pid, out)
-    one row per duty cycle. pid loop terms are flat typed columns
+          dt, err, ed, p, i, d, pid, out, temp2)
+    one row per duty cycle. temp2 is the optional second thermocouple
+    (NULL when none is fitted); databases created before it existed get
+    the column added in place, nothing is wiped. pid loop terms are flat typed columns
     (dt=timeDelta, ed=errDelta); t is the canonical sample time (the
     pid compute time, else the record time).
 
@@ -71,7 +73,8 @@ CREATE TABLE IF NOT EXISTS samples (
     i REAL,
     d REAL,
     pid REAL,
-    out REAL
+    out REAL,
+    temp2 REAL
 )
 """
 
@@ -144,6 +147,7 @@ class FiringDb:
         with self._con:
             self._con.execute(SCHEMA_FIRINGS)
             self._con.execute(SCHEMA_SAMPLES)
+            self._add_missing_sample_columns()
             self._con.execute(IDX_SAMPLES_FIRING)
         # run_started -> firing_id cache so each sample is one INSERT
         self._firing_ids = {}
@@ -151,6 +155,13 @@ class FiringDb:
             # prune on an isolated daemon thread so a large backlog
             # never blocks start-up or heater control.
             self.prune_old_firings_in_background(max_keep=max_firings)
+
+    def _add_missing_sample_columns(self):
+        """columns added after a database was created. unlike the legacy
+        layout these are additive, so existing firings are kept."""
+        if "temp2" not in _columns(self._con, "samples"):
+            log.info("adding temp2 column to the samples table")
+            self._con.execute("ALTER TABLE samples ADD COLUMN temp2 REAL")
 
     def _wipe_legacy(self):
         """drop pre-flat-schema tables for a clean start. the old
@@ -225,9 +236,9 @@ class FiringDb:
                         "INSERT INTO samples (firing_id,"
                         " t, runtime, temp, target, state, heat,"
                         " cost, heat_rate, catching_up, temp_errors,"
-                        " dt, err, ed, p, i, d, pid, out)"
+                        " dt, err, ed, p, i, d, pid, out, temp2)"
                         " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,"
-                        " ?, ?, ?, ?, ?, ?, ?, ?)",
+                        " ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (
                             firing_id,
                             t,
@@ -248,6 +259,7 @@ class FiringDb:
                             self._fnum(pid.get("d")),
                             self._fnum(pid.get("pid")),
                             self._fnum(pid.get("out")),
+                            self._fnum(oven_state.get("temperature2")),
                         ),
                     )
             return True
