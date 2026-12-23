@@ -10,9 +10,19 @@ import socket
 import digitalio
 import adafruit_bitbangio as bitbangio
 import statistics
+from failsafe import FailsafeLink
 from temp import to_c, to_display, delta_to_c, delta_to_display, display_pidstats, profile_to_c
 
 log = logging.getLogger(__name__)
+
+# why the failsafe unit last switched the power off (see failsafe/README.md)
+FAILSAFE_WHY = {
+    "button": "OFF button",
+    "pi": "this controller asked for it",
+    "link": "no contact with this controller",
+    "hot": "its thermocouple reached the over-temperature limit",
+    "tc": "its thermocouple stopped giving readings",
+}
 
 # run-end reasons for abort_run(). 'completed' and 'stopped' are normal
 # operation; anything else is an abort worth a run_aborted alert.
@@ -201,6 +211,14 @@ class RealBoard(Board):
         cs2 = getattr(config, "spi_cs2", None)
         if cs2 is None:
             return None
+        if getattr(config, "failsafe_enabled", False) and getattr(
+            config, "failsafe_thermocouple", False
+        ):
+            log.warning(
+                "spi_cs2 is ignored: the failsafe unit's thermocouple is the second "
+                "thermocouple (failsafe_thermocouple)"
+            )
+            return None
         first = self.temp_sensor
         shared = dict(cs_pin=cs2, spi=first.spi, bus_lock=first.bus_lock, name="thermocouple 2")
         if config.max31855:
@@ -216,6 +234,51 @@ class RealBoard(Board):
                 "the two are not compared, only the second one's health is checked"
             )
         return sensor
+
+
+class FailsafeThermocouple(object):
+    """the failsafe unit's own thermocouple, as the second thermocouple.
+
+    The Pico has a MAX31855 of its own, cuts the main power by itself at a
+    fixed limit, and reports what it reads in every status (every 2 s).
+    This presents that reading with the same interface as a thermocouple
+    wired to this controller, so it is logged, graphed and cross-checked
+    against the first one like any second thermocouple. it never drives
+    the PID. the offset (a calibration of the first sensor) is not applied."""
+
+    def __init__(self, link):
+        self.link = link
+        self.clock = link.clock
+        self.status = ThermocoupleTracker()
+        self._created = self.clock()
+        link.on_thermocouple = self._update
+
+    def start(self):
+        """nothing to start: the link thread delivers the readings"""
+
+    def _update(self, temp, fault):
+        if temp is None:
+            self.status.bad()
+        else:
+            self.status.good()
+
+    def has_reading(self):
+        return self.link.thermocouple()[0] is not None
+
+    def temperature(self):
+        """celsius, as last reported. raises when there is no reading that
+        is current (none yet, or the Pico has gone quiet), so the page
+        shows a gap rather than a line frozen at the last value"""
+        temp, _, age = self.link.thermocouple()
+        if temp is None or age is None:
+            raise RuntimeError("no reading from the failsafe unit's thermocouple yet")
+        if age > self.link.link_timeout:
+            raise RuntimeError("the failsafe unit's thermocouple reading is %d s old" % age)
+        return temp
+
+    def seconds_since_good_read(self):
+        _, _, age = self.link.thermocouple()
+        return age if age is not None else self.clock() - self._created
 
 
 class SimulatedBoard(Board):
@@ -639,6 +702,62 @@ class Oven(threading.Thread):
         """undo shutdown() when the process turned out not to exit.
         nothing to do for an oven with no real output."""
 
+    # the failsafe unit (a Pico that switches the main power, see
+    # failsafe/README.md). None unless config.failsafe_enabled on a real oven.
+    failsafe = None
+
+    def cut_main_power(self, reason):
+        """ask the failsafe unit to switch the main power off. does not
+        wait for it, so it is safe to call from anywhere, first thing."""
+        if self.failsafe is None:
+            return
+        try:
+            self.failsafe.request_off(reason)
+        except Exception:
+            log.error("could not ask the failsafe unit to cut the power", exc_info=True)
+
+    def failsafe_ready(self):
+        """(ok, reason): is the main power on and under the failsafe
+        unit's supervision? always ok without a failsafe unit."""
+        if self.failsafe is None:
+            return True, None
+        try:
+            return self.failsafe.permit()
+        except Exception:
+            log.error("failsafe unit check failed", exc_info=True)
+            return False, "failsafe unit check failed"
+
+    def failsafe_limit_reached_by(self, profile):
+        """(peak, limit) in celsius if the failsafe unit's thermocouple
+        would cut the power during this schedule, else None. the unit's
+        limit is fixed in its firmware; config.failsafe_max_temp_c tells
+        this controller what it is."""
+        if self.failsafe is None or not getattr(config, "failsafe_thermocouple", False):
+            return None
+        limit = getattr(config, "failsafe_max_temp_c", 1260)
+        peak = max(temp for (_, temp) in profile.data)
+        return (peak, limit) if peak >= limit else None
+
+    def check_failsafe(self):
+        """a firing needs the main power. if the failsafe unit has gone
+        quiet or reports the power off (OFF button, its own timeout), the
+        kiln has no power and the firing is over."""
+        if self.failsafe is None or self.state not in ("RUNNING", "PAUSED"):
+            return
+        snapshot = self.failsafe.snapshot()
+        if not snapshot["link"]:
+            log.info("emergency!!! lost contact with the failsafe unit")
+            self._emit("failsafe_link_lost")
+            self.abort_run(reason="lost contact with the failsafe unit")
+        elif snapshot["power"] != "on":
+            log.info("emergency!!! main power is off at the failsafe unit")
+            why = snapshot.get("why")
+            self._emit("failsafe_power_off", why=why)
+            self.abort_run(
+                reason="main power was switched off at the failsafe unit%s"
+                % (" (%s)" % (FAILSAFE_WHY[why]) if why in FAILSAFE_WHY else "")
+            )
+
     def recover_from_watchdog_trip(self):
         """called by the control loop at the top of every pass. nothing to
         do for an oven with no watchdog; RealOven overrides this."""
@@ -738,6 +857,16 @@ class Oven(threading.Thread):
                 raise OvenNotReadyError(
                     "cannot run, no temperature reading from the thermocouple yet"
                 )
+            ready, why = self.failsafe_ready()
+            if not ready:
+                raise OvenNotReadyError("cannot run, %s" % (why))
+            over = self.failsafe_limit_reached_by(profile)
+            if over is not None:
+                raise OvenNotReadyError(
+                    "cannot run, the schedule reaches %d but the failsafe unit "
+                    "switches the power off at %d"
+                    % (round(to_display(over[0])), round(to_display(over[1])))
+                )
             self._run_profile_locked(profile, startat, allow_seek)
 
     def _run_profile_locked(self, profile, startat, allow_seek):
@@ -773,6 +902,12 @@ class Oven(threading.Thread):
         # the lock spans reset() through the save so the idle tick cannot
         # see an IDLE oven whose restart file still says RUNNING, and a
         # save the oven thread started earlier cannot land after this one
+        # the main power goes first: before the lock, and before the state
+        # save, which is the step that can hang on a failing disk
+        if self.state in ("RUNNING", "PAUSED", "TUNING") and (
+            reason != END_STOPPED or getattr(config, "failsafe_cut_power_on_stop", True)
+        ):
+            self.cut_main_power(reason)
         with self._state_lock:
             context, was_active = self._end_run_locked(reason)
         self.end_of_run(reason, context, was_active)
@@ -921,6 +1056,7 @@ class Oven(threading.Thread):
                 self.abort_run(reason="temperature reading stale")
 
         self.check_second_thermocouple()
+        self.check_failsafe()
         self.check_heat_rate_emergency()
 
     def check_second_thermocouple(self):
@@ -1211,6 +1347,8 @@ class Oven(threading.Thread):
             "catching_up": self.catching_up,
             "temp_errors": temp_errors,
         }
+        if self.failsafe is not None:
+            state["failsafe"] = self.failsafe.snapshot()
         sensor2 = self.second_sensor()
         if sensor2 is not None:
             # reported as read, without the first sensor's offset
@@ -1548,6 +1686,13 @@ class Oven(threading.Thread):
                     # wait for the first real reading; the restart window
                     # keeps running, so a dead sensor still ends the wait.
                     duplog.info("automatic restart waiting for the first temperature reading")
+                elif self.state == "IDLE" and not self.failsafe_ready()[0]:
+                    # the main power is off until someone presses ON on the
+                    # failsafe unit: a restart after a power cut waits for that
+                    duplog.info(
+                        "automatic restart waiting for the main power: %s"
+                        % (self.failsafe_ready()[1])
+                    )
                 elif self.state == "IDLE" and self.should_i_automatic_restart() == True:
                     self.automatic_restart()
             self.check_safety_detectors()
@@ -1737,6 +1882,24 @@ class RealOven(Oven):
         # call parent init
         Oven.__init__(self)
 
+        # the failsafe unit that switches the main power. answers "on"
+        # only while this controller is well, see lib/failsafe.py
+        if getattr(config, "failsafe_enabled", False):
+            self.failsafe = FailsafeLink(
+                port=getattr(config, "failsafe_serial_port", "/dev/serial0"),
+                baud=getattr(config, "failsafe_baud", 115200),
+                link_timeout=getattr(config, "failsafe_link_timeout_seconds", 10),
+                healthy=self._failsafe_healthy,
+            )
+            if getattr(config, "failsafe_thermocouple", False):
+                self.board.temp_sensor2 = FailsafeThermocouple(self.failsafe)
+                if not getattr(config, "thermocouple_max_difference", 0):
+                    log.warning(
+                        "thermocouple_max_difference is 0: the failsafe unit's thermocouple "
+                        "is not compared with the first one"
+                    )
+            self.failsafe.start()
+
         # start thread
         self.start()
 
@@ -1753,9 +1916,25 @@ class RealOven(Oven):
 
     def shutdown(self):
         self.output.shutdown()
+        if self.failsafe is not None:
+            # the process is ending: send it now, from this thread
+            self.failsafe.request_off("controller stopping", flush=True)
 
     def rearm(self):
         self.output.rearm()
+        if self.failsafe is not None:
+            self.failsafe.release()
+
+    def _failsafe_healthy(self):
+        """the failsafe unit is answered "on" only while this holds. a
+        control loop that has stopped must not keep the power on."""
+        limit = float(getattr(config, "control_watchdog_seconds", 20) or 20)
+        limit = max(limit, 3 * float(self.time_step))
+        if time.monotonic() - self.control_heartbeat > limit:
+            return False, "control loop stalled"
+        if self.output.tripped:
+            return False, "control watchdog tripped"
+        return True, None
 
     def recover_from_watchdog_trip(self):
         """the watchdog cut the heater because this loop stalled. now that
@@ -1855,6 +2034,10 @@ class ControlWatchdog(threading.Thread):
                     "WATCHDOG: control loop made no progress for %d seconds, forcing heater off"
                     % (age)
                 )
+                # and the main power, in case the relay itself is the problem
+                cut = getattr(self.oven, "cut_main_power", None)
+                if cut is not None:
+                    cut("control loop stalled")
             # every pass, not just the first: cheap, and covers a pin
             # write that failed the first time
             self.oven.output.trip()

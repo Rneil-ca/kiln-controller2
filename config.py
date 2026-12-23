@@ -219,6 +219,34 @@ emergency_stale_reading_seconds = 30
 # systemd if the loop stays stuck. set to 0 to disable.
 control_watchdog_seconds = 20
 
+# failsafe unit (real ovens only): a Raspberry Pi Pico that switches the
+# kiln's main power, connected over a serial port. see failsafe/README.md.
+# the Pico switches the power off by itself when it hears nothing for 10
+# seconds, and whenever this controller answers "off". this controller
+# answers "off" when a firing completes or fails, when it is stopping, and
+# when its control loop is stuck. the power can only be switched ON by the
+# button on the Pico. a firing cannot start while the power is off.
+failsafe_enabled = False
+failsafe_serial_port = "/dev/serial0"
+failsafe_baud = 115200
+# seconds without a status from the Pico before it counts as lost
+failsafe_link_timeout_seconds = 10
+# also cut the main power when a firing is stopped by hand
+failsafe_cut_power_on_stop = True
+# the Pico has a thermocouple of its own (a MAX31855 wired to the Pico, not
+# to this controller). it cuts the main power by itself at 1260 C, a limit
+# fixed in the Pico's firmware, and reports what it reads every 2 seconds.
+# with this on, that reading is the second thermocouple: it is logged,
+# graphed as temperature2 and compared with the first one
+# (thermocouple_max_difference). it replaces spi_cs2 if both are set.
+# set to False if the Pico has no thermocouple (TC_ENABLED = False there).
+failsafe_thermocouple = True
+# the Pico's fixed limit (TC_MAX_C in failsafe/pico/main.py), in celsius,
+# whatever temp_scale is. only used to refuse a schedule that reaches it,
+# instead of having the power cut in the middle of the firing. changing it
+# here does not change the Pico.
+failsafe_max_temp_c = 1260
+
 # the PID auto-tuner (web interface) drives the relay itself and is not
 # covered by the emergency checks above, so it has its own limit: a tune
 # (heating plus cooling) that runs longer than this many minutes is

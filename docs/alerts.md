@@ -22,6 +22,8 @@ Alerts come in three tiers, shown most critical first in the panel:
 | `heat_rate_too_low` | Kiln not heating fast enough | The kiln fell too far behind its ramp and the run was aborted. Usually a failed element or a relay stuck open. |
 | `relay_stuck_on` | Relay stuck on | Elements commanded off but temperature keeps climbing -- the relay may be welded closed. |
 | `tc_failure` | Thermocouple failure | Lost thermocouple connection, a short circuit, an out-of-range cold junction, or too many read errors in a row. |
+| `failsafe_link_lost` | Lost contact with failsafe unit | The failsafe unit stopped answering during a run. It cuts the power itself after 10 seconds. The run is aborted. |
+| `failsafe_power_off` | Main power switched off | The failsafe unit reports the main power off during a run (OFF button or its own timeout). The run is aborted. |
 | `tc_mismatch` | Thermocouples disagree | A second thermocouple is fitted and the two differ by more than `thermocouple_max_difference`. The run is aborted. |
 | `temp_implausible` | Implausible temperature reading | A reading jumped or flatlined in a way that suggests a failing sensor or loose wiring. |
 

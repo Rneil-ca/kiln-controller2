@@ -161,6 +161,14 @@ class Tuner:
             self.state = self.ERROR
             self.error = "oven is busy (state: %s)" % self.oven.state
             return
+        ready = getattr(self.oven, "failsafe_ready", None)
+        if ready is not None and self.oven.state == "IDLE":
+            ok, why = ready()
+            if not ok:
+                log.error("cannot tune, %s" % why)
+                self.state = self.ERROR
+                self.error = why
+                return
 
         self.state = self.HEATING
         self.phase = "heating"
@@ -227,6 +235,10 @@ class Tuner:
                     self.oven.target = 0
                 self.oven.state = "IDLE"
                 self.oven.heat = 0
+                # the tune is over like a firing is: main power off
+                cut = getattr(self.oven, "cut_main_power", None)
+                if cut is not None:
+                    cut("tuning finished")
             elif self.oven.state == "IDLE":
                 # Stop already returned the oven to idle, but this loop's last
                 # pass may have set oven.heat after that. clear it so the page

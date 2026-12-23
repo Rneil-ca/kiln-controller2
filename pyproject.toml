@@ -12,6 +12,8 @@ dependencies = [
     "requests ==2.34.2",
     "setuptools==84.2.1",
     "websocket-client==1.9.2",
+    # serial link to the failsafe unit (only used when failsafe_enabled)
+    "pyserial==3.5",
     # for folks running raspberry pis
     # we have no proof of anyone using another board yet, but when that
     # happens, you might want to comment this out.

@@ -49,6 +49,18 @@ ALERTS = [
         "criticality": CRITICAL,
     },
     {
+        "id": "failsafe_link_lost",
+        "label": "Lost contact with failsafe unit",
+        "description": "The failsafe unit that switches the main power stopped answering. It cuts the power itself after 10 seconds. The run was aborted.",
+        "criticality": CRITICAL,
+    },
+    {
+        "id": "failsafe_power_off",
+        "label": "Main power switched off",
+        "description": "The failsafe unit reports the main power off during a firing (OFF button, or it timed out). The run was aborted.",
+        "criticality": CRITICAL,
+    },
+    {
         "id": "tc_mismatch",
         "label": "Thermocouples disagree",
         "description": "The two thermocouples differ by more than the configured limit, so at least one is wrong. The run was aborted.",
